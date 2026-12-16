@@ -697,7 +697,6 @@ function duelPointerAt(px, py) {
     if (s.role === 'host') { if (s.world) s.world.mk = mk; }
     else s.localMk = mk;
   }
-  sfx.click();
 }
 
 function doDuelCast(key, pt) {
