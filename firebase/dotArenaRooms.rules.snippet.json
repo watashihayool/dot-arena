@@ -1,0 +1,98 @@
+"dotArenaRooms": {
+    "$code": {
+      ".read": "auth != null",
+      ".write": "auth != null && !newData.exists() && data.child('meta').child('hostUid').val() === auth.uid",
+      "meta": {
+        ".write": "auth != null && (!data.exists() || data.child('hostUid').val() === auth.uid)",
+        ".validate": "newData.hasChildren(['hostUid', 'state', 'round'])",
+        "hostUid": {
+          ".validate": "newData.isString() && newData.val() === auth.uid"
+        },
+        "hostName": {
+          ".validate": "newData.isString() && newData.val().length <= 16"
+        },
+        "state": {
+          ".validate": "newData.isString() && newData.val().matches(/^(lobby|countdown|fighting|finished)$/)"
+        },
+        "round": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 999"
+        },
+        "winnerUid": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "startedAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "createdAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "updatedAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "v": {
+          ".validate": "newData.isNumber()"
+        }
+      },
+      "lobby": {
+        "$uid": {
+          ".write": "auth != null && (auth.uid === $uid || auth.uid === root.child('dotArenaRooms').child($code).child('meta').child('hostUid').val())",
+          ".validate": "newData.hasChildren(['name', 'charIndex', 'ready'])",
+          "uid": {
+            ".validate": "newData.isString() && newData.val() === $uid"
+          },
+          "name": {
+            ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 16"
+          },
+          "charIndex": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 2"
+          },
+          "ready": {
+            ".validate": "newData.isBoolean()"
+          },
+          "rematch": {
+            ".validate": "newData.isBoolean()"
+          },
+          "online": {
+            ".validate": "newData.isBoolean()"
+          },
+          "joinedAt": {
+            ".validate": "newData.isNumber()"
+          }
+        }
+      },
+      "input": {
+        "$uid": {
+          ".write": "auth != null && (auth.uid === $uid || (!newData.exists() && auth.uid === root.child('dotArenaRooms').child($code).child('meta').child('hostUid').val()))",
+          ".validate": "newData.hasChildren(['k', 'ax', 'ay', 'cs'])",
+          "k": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 15"
+          },
+          "ax": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 320"
+          },
+          "ay": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 180"
+          },
+          "cs": {
+            ".validate": "newData.isNumber() && newData.val() >= 0"
+          },
+          "ck": {
+            ".validate": "newData.isString() && newData.val().length <= 1"
+          },
+          "cax": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 320"
+          },
+          "cay": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 180"
+          },
+          "at": {
+            ".validate": "newData.isNumber()"
+          }
+        }
+      },
+      "state": {
+        ".write": "auth != null && auth.uid === root.child('dotArenaRooms').child($code).child('meta').child('hostUid').val()",
+        ".validate": "newData.isString() && newData.val().length <= 24000"
+      }
+    }
+  }

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>도트 아레나</title>
+<meta name="claude:search" content="2등신 도트 캐릭터 검사·마법사·궁수가 싸우는 픽셀 아트 아레나. 허수아비 연습 모드와 Google 로그인 후 6자리 방 코드로 즐기는 실시간 1대1 대전을 지원한다.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link href="https://fonts.googleapis.com/css2?family=DotGothic16&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main id="app">
+
+  <section class="scr on" id="menu">
+    <div class="topbar"><div class="authbox" data-auth></div></div>
+    <h1>도트 아레나</h1>
+    <p>2등신 용사 셋 — 허수아비 연습과 실시간 1대1 대전</p>
+    <canvas id="hero" width="56" height="48"></canvas>
+    <div class="col">
+      <button class="btn" id="bplay" type="button">허수아비 연습</button>
+      <button class="btn" id="bduel" type="button">1대1 대전</button>
+      <button class="btn" id="bchar" type="button">캐릭터</button>
+    </div>
+    <button class="btn s" id="bmute" type="button">소리: 켜짐</button>
+  </section>
+
+  <section class="scr" id="chars">
+    <h1 class="h-sub">캐릭터 선택</h1>
+    <div id="cards"></div>
+    <button class="btn" id="bback" type="button">돌아가기</button>
+  </section>
+
+  <section class="scr" id="play">
+    <div class="bar">
+      <div id="info">총 피해 0 / 초당 피해 0</div>
+      <div><button class="btn s" id="breset" type="button">더미 초기화</button> <button class="btn s" id="bmenu" type="button">메뉴</button></div>
+    </div>
+    <div class="stage"><canvas id="c" width="320" height="180"></canvas></div>
+    <div id="hud" class="hudbar"></div>
+    <p class="hint">클릭(좌/우 모두)으로 이동 · 더미를 클릭하면 평타 사거리까지 다가가 자동 평타 · 마우스로 조준해 Q W E R 스킬 (PC 권장, 아래 버튼 터치도 가능)</p>
+  </section>
+
+  <section class="scr" id="duel">
+    <h1 class="h-sub">1대1 대전</h1>
+    <div class="authbox" data-auth></div>
+    <div class="panel col">
+      <label class="field">닉네임 <input id="nick" maxlength="12" autocomplete="off" placeholder="닉네임 (최대 12자)"></label>
+      <button class="btn" id="bcreate" type="button">방 만들기</button>
+      <div class="joinrow">
+        <input id="code" maxlength="6" autocomplete="off" placeholder="방 코드 6자리" spellcheck="false">
+        <button class="btn s" id="bjoin" type="button">입장</button>
+      </div>
+      <p id="duelmsg" class="msg"></p>
+    </div>
+    <p class="hint">Google 로그인 후 방을 만들거나, 친구가 만든 6자리 코드로 입장하세요. 방장이 시작하면 1대1 전투가 시작됩니다.</p>
+    <button class="btn" id="bduelback" type="button">돌아가기</button>
+  </section>
+
+  <section class="scr" id="lobby">
+    <h1 class="h-sub">대기실</h1>
+    <div class="codebox"><span>방 코드</span><b id="lobbycode">------</b><button class="btn s" id="bcopy" type="button">복사</button></div>
+    <div class="lobbygrid">
+      <div class="pcard" id="pc0"></div>
+      <div class="vs">VS</div>
+      <div class="pcard" id="pc1"></div>
+    </div>
+    <div class="charrow" id="lobby-chars"></div>
+    <p id="lobbymsg" class="msg"></p>
+    <div class="row">
+      <button class="btn" id="bready" type="button">준비하기</button>
+      <button class="btn" id="bstart" type="button" style="display:none">시작하기</button>
+      <button class="btn s" id="bleave" type="button">나가기</button>
+    </div>
+  </section>
+
+  <section class="scr" id="duelplay">
+    <div class="duelhud">
+      <div class="hpwrap">
+        <div class="hpname"><span id="hpname0">P1</span><em id="hpchar0">검사</em></div>
+        <div class="hpbar"><i id="hpfill0"></i></div>
+        <div class="hpnum" id="hpnum0">1000 / 1000</div>
+      </div>
+      <div class="roundbox" id="roundbox">ROUND 1</div>
+      <div class="hpwrap right">
+        <div class="hpname"><em id="hpchar1">검사</em><span id="hpname1">P2</span></div>
+        <div class="hpbar"><i id="hpfill1"></i></div>
+        <div class="hpnum" id="hpnum1">1000 / 1000</div>
+      </div>
+    </div>
+    <div class="stage duelstage">
+      <canvas id="c2" width="320" height="180"></canvas>
+      <div id="cdoverlay" class="cdoverlay"></div>
+      <div id="kooverlay" class="kooverlay"></div>
+      <div id="resultbox" class="resultbox">
+        <h2 id="resulttitle">승리!</h2>
+        <p id="resultdesc"></p>
+        <div class="row">
+          <button class="btn" id="brematch" type="button">다시 싸우기</button>
+          <button class="btn s" id="bresultmenu" type="button">메뉴로</button>
+        </div>
+      </div>
+    </div>
+    <div id="hud2" class="hudbar"></div>
+    <p class="hint">방향키 이동 · 마우스 조준 · 좌클릭/Space 평타 · Q W E R 스킬 · 터치: 화면 드래그 이동, 아래 버튼으로 스킬</p>
+  </section>
+
+  <div id="toast" class="toast"></div>
+</main>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
