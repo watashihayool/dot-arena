@@ -124,6 +124,7 @@ python3 tests/run_unit.py    # 단위·세션 통합 테스트 (26개 — 클릭
 python3 tests/solo_check.py  # 연습장 3종 캐릭터 이동·평타·QWER·캔버스 HUD·초기화 (52개)
 python3 tests/ui_flow.py     # 1대1 UI E2E: 방 생성→복사→입장→준비→시작→클릭 이동·타겟→KO→재대결→이탈 (50개)
 python3 tests/preview.py     # 시작·캐릭터 선택 스크린샷 → work/dot-arena-preview.png
+python3 tests/live_check.py  # 배포된 라이브 URL 검증 (HTTP 200·콘솔 에러 0건·캐릭터/캔버스 HUD/링/테두리)
 ```
 
 - 콘솔 에러·pageerror 0건 확인
