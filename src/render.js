@@ -1,9 +1,13 @@
 /**
  * src/render.js — 배경·전투 장면 렌더링 (원본 도트 아레나 배경/이펙트 계승)
+ *   · 캔버스(320×180) 내부 왼쪽 아래의 네모난 스킬 칸 5개 (원본 hudDraw 계승)
+ *   · 타겟을 잡으면 상대 도트 외곽에 빨간 테두리 (원본 p.tg 표시)
+ *   · 클릭 이동 지점에 초록 링 (원본 p.mk)
  */
-import { W, H, DX, DY } from './sim.js';
-import { CH } from './characters.js';
+import { W, H, DX, DY, cdTicks } from './sim.js';
+import { CH, SKILL_KEYS } from './characters.js';
 import { spr } from './sprites.js';
+import { iconSet } from './icons.js';
 
 function makeBackground() {
   const bg = document.createElement('canvas');
@@ -56,9 +60,15 @@ function disc(g, x, y, r, col, al, ring) {
   g.globalAlpha = 1;
 }
 
-function drawDummy(g, dum) {
+function drawDummy(g, dum, tg) {
   const x = dum.x + (dum.sh > 0 ? (dum.x % 2 ? 2 : -2) : 0), y = dum.y, w = dum.fl > 0;
   g.globalAlpha = 0.35; g.fillStyle = '#000'; g.fillRect(x - 14, y + 19, 28, 5); g.globalAlpha = 1;
+  // 타겟(p.tg) 빨간 테두리 — 원본 drawDummy 계승
+  if (tg) {
+    g.fillStyle = '#ff3b3b';
+    [[x - 2, y - 4, 4, 22], [x - 16, y - 11, 32, 6], [x - 10, y + 17, 20, 4], [x - 7, y - 12, 14, 16], [x - 6, y - 24, 12, 12], [x - 6, y - 30, 12, 7]]
+      .forEach((r) => g.fillRect(r[0] - 2, r[1] - 2, r[2] + 4, r[3] + 4));
+  }
   const C = (a) => (w ? '#fff' : a);
   g.fillStyle = C('#6e7a80'); g.fillRect(x - 10, y + 17, 20, 4);
   g.fillStyle = C('#8c999f'); g.fillRect(x - 10, y + 17, 20, 1);
@@ -96,6 +106,45 @@ function drawDummy(g, dum) {
   g.fillStyle = '#ff9d8f'; g.fillRect(x - 16, y - 40, 32 * Math.max(0, dum.hp) / 1000, 2);
 }
 
+/**
+ * 캔버스 안 왼쪽 아래의 네모난(20×20 정사각형) 스킬 쿨타임 칸 5개 — 원본 hudDraw() 그대로.
+ * 준비되면 노란 테두리(#ffd166), 쿨타임 중엔 어두운 반투명 오버레이가 위에서 내려오고 남은 초를 보여 준다.
+ */
+export function drawSkillHud(g, charIndex, cds, pvp) {
+  const ci = Math.max(0, Math.min(CH.length - 1, charIndex | 0));
+  const ch = CH[ci];
+  const icons = iconSet()[ci];
+  g.textAlign = 'center';
+  SKILL_KEYS.forEach((k, i) => {
+    const x = 6 + i * 24, y = H - 26;
+    const s = ch.sk[k];
+    const cd = Math.max(0, (cds && cds[k]) || 0);
+    const max = Math.max(1, cdTicks(s, k, !!pvp));
+    const cooling = cd > 0;
+    g.fillStyle = cooling ? '#55687c' : '#ffd166';
+    g.fillRect(x, y, 20, 20);
+    g.fillStyle = '#0c1219';
+    g.fillRect(x + 1, y + 1, 18, 18);
+    g.drawImage(icons[k], x + 2, y + 2);
+    if (cooling) {
+      g.fillStyle = 'rgba(8,12,18,.7)';
+      g.fillRect(x + 1, y + 1, 18, Math.min(18, (18 * cd) / max));
+      if (k !== 'a') {
+        g.font = 'bold 8px DotGothic16, monospace';
+        g.lineWidth = 2; g.strokeStyle = '#0c1219';
+        const t = Math.ceil(cd / 60);
+        g.strokeText(t, x + 10, y + 14);
+        g.fillStyle = '#fff';
+        g.fillText(t, x + 10, y + 14);
+      }
+    }
+    g.font = '7px DotGothic16, sans-serif';
+    g.fillStyle = '#ffd166';
+    g.fillText(k === 'a' ? '평' : k.toUpperCase(), x + 10, y - 2);
+  });
+  g.textAlign = 'center';
+}
+
 /** view: World 또는 게스트 뷰 */
 export function drawWorld(g, view) {
   g.drawImage(bg(), 0, 0);
@@ -131,15 +180,21 @@ export function drawWorld(g, view) {
 
   // 액터 y 정렬
   const actors = [];
-  if (!view.pvp && view.dummy) actors.push({ y: view.dummy.y, draw: () => drawDummy(g, view.dummy) });
-  (view.fighters || []).forEach((f) => {
+  const fighters = view.fighters || [];
+  if (!view.pvp && view.dummy) actors.push({ y: view.dummy.y, draw: () => drawDummy(g, view.dummy, !!(fighters[0] && fighters[0].tg)) });
+  fighters.forEach((f, i) => {
+    // 반대편(fighters[1-i])이 나를 타겟으로 잡았으면 빨간 테두리
+    const other = fighters[1 - i];
+    const marked = !!(other && other.tg);
     actors.push({
       y: f.y,
       draw: () => {
         const ch = CH[f.charIndex] || CH[0];
         const bob = f.moving && ((fr >> 3) & 1) ? -1 : 0;
         const white = f.hitFlash > 0 && (fr % 4 < 2);
-        spr(g, ch, f.x, f.y, f.ang || 0, f.swing || 0, bob, { white, dead: !!f.dead, shadow: true });
+        spr(g, ch, f.x, f.y, f.ang || 0, f.swing || 0, bob, {
+          white, dead: !!f.dead, shadow: true, outline: marked ? '#ff3b3b' : null,
+        });
         if (f.buff > 0 && !f.dead) disc(g, f.x, f.y + 14, 14, '#ffd166', 0.7, 1);
       },
     });
@@ -168,6 +223,10 @@ export function drawWorld(g, view) {
     g.fillText(t.v, t.x, t.y);
   }
   g.globalAlpha = 1;
+
+  // 캔버스 안 네모난 스킬 쿨타임 칸 (연습장·1대1 공통)
+  if (view.hud) drawSkillHud(g, view.hud.ci, view.hud.cd || {}, !!view.hud.pvp);
+  g.textAlign = 'left';
 }
 
-export { DX, DY };
+export { DX, DY, drawDummy };

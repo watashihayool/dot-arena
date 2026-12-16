@@ -175,12 +175,65 @@ function mkWhite(src) {
   return cv;
 }
 
+/** '#rrggbb' → [r, g, b] */
+function hexRgb(hex) {
+  const h = String(hex || '#ff3b3b').replace('#', '');
+  return [parseInt(h.slice(0, 2), 16) || 0, parseInt(h.slice(2, 4), 16) || 0, parseInt(h.slice(4, 6), 16) || 0];
+}
+
+/**
+ * 스프라이트 알파를 상하좌우로 2px 확장해 색 테두리(도트 외곽선)를 만든다.
+ * 반환 캔버스는 좌우 2px 패딩이 붙은 (w+4)×(h+4) 이며, 그 위에 캐릭터를 덮어 그리면
+ * 도트 느낌을 해치지 않고 또렷한 테두리만 남는다.
+ */
+export const OUTLINE_PAD = 2;
+function mkOutline(src, color) {
+  const w = src.width, h = src.height, pad = OUTLINE_PAD;
+  const tmp = document.createElement('canvas');
+  tmp.width = w; tmp.height = h;
+  const tc = tmp.getContext('2d');
+  tc.drawImage(src, 0, 0);
+  const data = tc.getImageData(0, 0, w, h).data;
+  let cur = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) cur[i] = data[i * 4 + 3] > 8 ? 1 : 0;
+  for (let pass = 0; pass < pad; pass++) {
+    const next = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (cur[i]) { next[i] = 1; continue; }
+        if ((x > 0 && cur[i - 1]) || (x < w - 1 && cur[i + 1]) || (y > 0 && cur[i - w]) || (y < h - 1 && cur[i + w])) next[i] = 1;
+      }
+    }
+    cur = next;
+  }
+  const out = document.createElement('canvas');
+  out.width = w + pad * 2; out.height = h + pad * 2;
+  const oc = out.getContext('2d');
+  const img = oc.createImageData(out.width, out.height);
+  const [r, g, b] = hexRgb(color);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!cur[y * w + x]) continue;
+      const o = ((y + pad) * out.width + (x + pad)) * 4;
+      img.data[o] = r; img.data[o + 1] = g; img.data[o + 2] = b; img.data[o + 3] = 255;
+    }
+  }
+  oc.putImageData(img, 0, 0);
+  return out;
+}
+
 let _cache = null;
 export function spriteSet() {
   if (_cache) return _cache;
   _cache = CH.map((ch) => {
     const f0 = mkChar(ch, 0), f1 = mkChar(ch, 1);
-    return { norm: [f0, f1], white: [mkWhite(f0), mkWhite(f1)] };
+    return {
+      norm: [f0, f1],
+      white: [mkWhite(f0), mkWhite(f1)],
+      // 타겟 표시용 빨간 테두리 (원본 p.tg 표시를 캐릭터 외곽선으로)
+      outline: [mkOutline(f0, '#ff3b3b'), mkOutline(f1, '#ff3b3b')],
+    };
   });
   return _cache;
 }
@@ -227,7 +280,8 @@ function drawWeapon(c, ch, x, y, ang, swing, bob) {
 
 /**
  * 캐릭터를 (x,y)=몸통 중심 좌표에 그린다. 스프라이트 캔버스는 (x-12, y-16) 에 놓인다.
- * opts: { shadow=false, white=false, dead=false }
+ * opts: { shadow=false, white=false, dead=false, outline='#ff3b3b' }
+ *   outline 은 타겟을 잡았을 때 캐릭터 도트 외곽에 또렷한 색 테두리를 그린다.
  */
 export function spr(c, ch, x, y, ang, swing, bob = 0, opts = {}) {
   const set = spriteSet()[CH.indexOf(ch)];
@@ -246,6 +300,7 @@ export function spr(c, ch, x, y, ang, swing, bob = 0, opts = {}) {
     return;
   }
   const img = (opts.white ? set.white : set.norm)[bob ? 1 : 0];
+  if (opts.outline) c.drawImage(set.outline[bob ? 1 : 0], rx - 12 - OUTLINE_PAD, ry - 16 + (bob || 0) - OUTLINE_PAD);
   c.drawImage(img, rx - 12, ry - 16 + (bob || 0));
   if (!opts.noWeapon) drawWeapon(c, ch, rx, ry, ang, swing, bob || 0);
 }

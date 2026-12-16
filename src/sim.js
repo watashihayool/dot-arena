@@ -3,7 +3,12 @@
  *
  * 원본 도트 아레나의 전투 로직(스킬 정의·판정·이펙트·초당 피해 계산)을
  * World 클래스로 옮기고, 1대1(pvp)에서는 HP 1000·크리티컬·넉백·KO 를 추가한다.
- * 연습장(pvp=false)은 원본 수치·동작을 그대로 유지한다.
+ *
+ * 조작은 연습장·1대1 모두 **원본 그대로** 한 가지 틀을 쓴다.
+ *   · 클릭(좌/우 모두)으로 이동        → f.go = {x, y}
+ *   · 상대를 클릭하면 타겟 고정        → f.tg = true
+ *     → 평타 사거리(ch.rng)까지 스스로 다가가서 자동 평타
+ *   · 마우스로 조준해 Q W E R 스킬
  */
 import { CH, SKILL_KEYS } from './characters.js';
 
@@ -14,6 +19,10 @@ export const CRIT = 0.25;
 export const CRIT_MULT = 1.75;
 export const PVP_SCALE = 3;
 export const HIT_R = 10;
+/** 클릭 이동 지점에 퍼지는 초록 링 (원본 p.mk 색) */
+export const RING_COLOR = '#7dff8a';
+/** 타겟을 잡았을 때 상대 테두리 색 (원본 p.tg 빨간 표시) */
+export const TARGET_COLOR = '#ff3b3b';
 
 export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
@@ -22,6 +31,35 @@ export function cdTicks(skill, key, pvp) {
   if (pvp) return Math.max(1, Math.round(skill.cd * 60 * (key === 'r' ? 1.25 : 1)));
   if (key === 'a') return Math.max(1, Math.round(skill.cd * 60));
   return Math.round(skill.cd * 60 * (key === 'r' ? 3 : 2));
+}
+
+/**
+ * 클릭 이동 / 타겟 접근 이동 (원본 upd() 의 이동 부분을 그대로 함수로 뺀 것)
+ *   · f.tg 이고 상대가 사거리(ch.rng) 밖이면 상대에게 다가간다.
+ *   · 아니면 f.go(클릭 지점)로 걸어가고, 도착하면 f.go 를 비운다.
+ * sp 는 이번 틱에 움직일 거리(px). scale 은 게스트 예측용 배율.
+ * 움직였으면 true.
+ */
+export function advanceMove(f, opp, sp, scale = 1) {
+  const ch = CH[f.charIndex];
+  let gx = null, gy = null;
+  if (f.tg && opp) {
+    if (Math.hypot(opp.x - f.x, opp.y - f.y) > ch.rng) { gx = opp.x; gy = opp.y; }
+  } else if (f.go) {
+    gx = f.go.x; gy = f.go.y;
+  }
+  if (gx == null) return false;
+  const gd = Math.hypot(gx - f.x, gy - f.y) || 1;
+  const step = sp * scale;
+  if (gd <= step && !f.tg) {
+    // 도착(또는 이미 그 자리)이면 걷는 모션 없이 멈춘다
+    f.x = gx; f.y = gy; f.go = null;
+    return false;
+  }
+  f.x += ((gx - f.x) / gd) * step;
+  f.y += ((gy - f.y) / gd) * step;
+  f.ang = Math.atan2(gy - f.y, gx - f.x);
+  return true;
 }
 
 const EFFECT_DEFAULTS = {
@@ -46,7 +84,7 @@ export class World {
     this.winner = -1;
     this.koAt = 0;
     this.dummy = { x: DX, y: DY, hp: 1000, fl: 0, sh: 0 };
-    this.mk = null; // 연습장 이동 목표 마커
+    this.mk = null; // 클릭 이동 링 (원본 p.mk)
   }
 
   addFighter(charIndex, x, y, side = 0) {
@@ -60,12 +98,18 @@ export class World {
       cd: {},
       swing: 0, buff: 0, dash: 0, dvx: 0, dvy: 0,
       kbx: 0, kby: 0, hitFlash: 0, dead: false,
-      mvx: 0, mvy: 0,        // 1대1 이동 입력(정규화 벡터)
-      go: null, tg: false,   // 연습장 클릭 이동 / 허수아비 자동 평타
+      go: null, tg: false,   // 클릭 이동 지점 / 상대 타겟 고정 (원본 p.mv · p.tg)
       moving: 0,
     };
     this.fighters.push(f);
     return f;
+  }
+
+  /** f 가 노리는 상대(연습장은 허수아비, 1대1은 반대편 파이터)의 좌표 */
+  opponentOf(f) {
+    if (!this.pvp) return { x: this.dummy.x, y: this.dummy.y };
+    const o = this.fighters[1 - f.idx];
+    return o ? { x: o.x, y: o.y } : null;
   }
 
   speedNow(f) {
@@ -180,33 +224,20 @@ export class World {
     if (f.hitFlash > 0) f.hitFlash--;
     f.moving = 0;
     if (f.dead || this.over) { f.kbx = 0; f.kby = 0; return; }
-    const ch = CH[f.charIndex];
     const sp = this.speedNow(f);
 
     if (f.dash > 0) {
       f.x += f.dvx; f.y += f.dvy; f.dash--;
       if (f.dash === 0) { f.dvx = 0; f.dvy = 0; }
       f.moving = 1;
-    } else if (this.pvp) {
-      if (f.mvx || f.mvy) {
-        const ml = Math.hypot(f.mvx, f.mvy) || 1;
-        f.x += (f.mvx / ml) * sp;
-        f.y += (f.mvy / ml) * sp;
-        f.moving = 1;
-      }
     } else {
-      // 연습장: 클릭 이동 / 허수아비 접근 (원본 upd 계승)
-      let gx = null, gy = null;
-      if (f.tg) {
-        if (Math.hypot(DX - f.x, DY - f.y) > ch.rng) { gx = DX; gy = DY; }
-      } else if (f.go) { gx = f.go.x; gy = f.go.y; }
-      if (gx != null) {
-        const gd = Math.hypot(gx - f.x, gy - f.y) || 1;
-        if (gd <= sp && !f.tg) { f.x = gx; f.y = gy; f.go = null; }
-        else { f.x += ((gx - f.x) / gd) * sp; f.y += ((gy - f.y) / gd) * sp; f.ang = Math.atan2(gy - f.y, gx - f.x); f.moving = 1; }
+      // 연습장·1대1 공통: 클릭 이동 / 상대 타겟 접근 (원본 upd 계승)
+      if (advanceMove(f, this.opponentOf(f), sp)) f.moving = 1;
+      if (!this.pvp) {
+        // 허수아비와 겹치지 않게 살짝 밀어낸다 (원본 계승)
+        const ex = f.x - DX, ey = f.y - DY, ed = Math.hypot(ex, ey);
+        if (ed < 30 && ed > 0) { f.x = DX + (ex / ed) * 30; f.y = DY + (ey / ed) * 30; }
       }
-      const ex = f.x - DX, ey = f.y - DY, ed = Math.hypot(ex, ey);
-      if (ed < 30 && ed > 0) { f.x = DX + (ex / ed) * 30; f.y = DY + (ey / ed) * 30; }
     }
     // 넉백
     if (f.kbx || f.kby) {
@@ -238,13 +269,15 @@ export class World {
       }
     }
 
-    // 연습장: 허수아비 자동 평타 (원본 계승)
-    if (!this.pvp && fs[0] && !this.over) {
-      const f = fs[0];
+    // 타겟을 잡았으면 사거리 안에서 자동 평타 (연습장 허수아비 / 1대1 상대 공통)
+    for (const f of fs) {
+      if (this.over || f.dead || !f.tg || f.dash > 0 || f.cd.a > 0) continue;
       const ch = CH[f.charIndex];
-      if (f.tg && !(f.cd.a > 0) && f.dash <= 0 && Math.hypot(DX - f.x, DY - f.y) <= ch.rng) {
-        this.cast(0, 'a', DX, DY - 6);
-      }
+      const opp = this.opponentOf(f);
+      if (!opp) continue;
+      if (Math.hypot(opp.x - f.x, opp.y - f.y) > ch.rng) continue;
+      const ay = this.pvp ? opp.y - 2 : opp.y - 6;
+      this.cast(f.idx, 'a', opp.x, ay);
     }
 
     for (const e of this.E) {

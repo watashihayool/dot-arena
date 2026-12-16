@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""1대1 UI 흐름 E2E 검증 (인메모리 허브를 Firebase 어댑터 자리에 주입해 실제 화면·세션 로직을 그대로 구동)"""
+"""1대1 UI 흐름 E2E 검증
+   · 인메모리 허브를 Firebase 어댑터 자리에 주입해 실제 화면·세션 로직을 그대로 구동
+   · 원본 기본 틀 회귀 검증: 클릭(좌/우) 이동 + 초록 링, 상대 클릭 타겟 + 빨간 테두리 + 자동 평타,
+     캔버스 안 네모난 스킬 쿨타임 칸, Q W E R 마우스 조준 발사
+"""
 import functools, http.server, json, os, socketserver, sys, threading
 
 os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', '/workspace/.pw')
@@ -8,9 +12,15 @@ from playwright.sync_api import sync_playwright  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'tests')
+W, H = 320, 180
+SLOT_Y = H - 26
+GOLD = [255, 209, 102]
+
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, *a): pass
+    def log_message(self, *a):
+        pass
+
 
 def main():
     handler = functools.partial(Quiet, directory=ROOT)
@@ -20,9 +30,31 @@ def main():
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     errors = []
     checks = []
+
     def check(cond, name):
         checks.append((bool(cond), name))
         print(('PASS' if cond else 'FAIL'), '-', name)
+
+    def canvas_px(page, x, y, canvas_id='c2'):
+        return page.evaluate(
+            """([id,x,y]) => {
+              const g = document.getElementById(id).getContext('2d');
+              const d = g.getImageData(x, y, 1, 1).data;
+              return [d[0], d[1], d[2]];
+            }""",
+            [canvas_id, x, y],
+        )
+
+    def count_red(page):
+        return page.evaluate(
+            """() => {
+              const g = document.getElementById('c2').getContext('2d');
+              const d = g.getImageData(0, 0, 320, 180).data;
+              let n = 0;
+              for (let i = 0; i < d.length; i += 4) if (d[i] === 255 && d[i+1] === 59 && d[i+2] === 59) n++;
+              return n;
+            }""")
+
     with sync_playwright() as p:
         browser = p.chromium.launch(args=['--disable-dev-shm-usage'])
         page = browser.new_page(viewport={'width': 900, 'height': 950})
@@ -112,44 +144,91 @@ def main():
         check(page.inner_text('#hpname0') == '호스트' and page.inner_text('#hpname1') == '친구', 'HP HUD 닉네임 표시')
         check(page.inner_text('#hpchar0') == '검사' and page.inner_text('#hpchar1') == '궁수', 'HP HUD 직업 표시')
 
-        # 방장 이동 (방향키 왼쪽)
-        x0 = page.evaluate("() => window.__dotArena.app.session.world.fighters[0].x")
-        page.keyboard.down('ArrowLeft')
-        page.wait_for_timeout(350)
-        page.keyboard.up('ArrowLeft')
-        x1 = page.evaluate("() => window.__dotArena.app.session.world.fighters[0].x")
-        check(x1 < x0 - 3, f'방향키 이동 반영 ({x0:.1f} → {x1:.1f})')
+        # 1대1도 원본 기본 틀: 캔버스 안 네모난 스킬 칸 5개 + 캔버스 아래 HTML 슬롯은 숨김
+        disp = page.evaluate("() => getComputedStyle(document.getElementById('hud2')).display")
+        check(disp == 'none', f'PC에서 캔버스 아래 HTML 스킬 슬롯 숨김(display={disp})')
+        ready5 = all(canvas_px(page, 6 + i * 24, SLOT_Y) == GOLD for i in range(5))
+        square = (canvas_px(page, 25, SLOT_Y + 19) == GOLD
+                  and canvas_px(page, 26, SLOT_Y) != GOLD
+                  and canvas_px(page, 6, SLOT_Y + 20) != GOLD)
+        check(ready5 and square, '1대1 캔버스 안 20×20 네모난 스킬 칸 5개(노란 테두리)')
 
-        # 게스트 입력(이동·스킬) 시뮬레이션: 왼쪽으로 이동 후 방장에게 삼연사
-        page.evaluate("""async (root) => {
-          const hub = window.__hub; const g = hub.adapterFor('guest');
-          // aim at host
-          const hostPos = window.__dotArena.app.session.world.fighters[0];
-          await g.update(root + '/input/guest1', { k: 4, ax: hostPos.x, ay: hostPos.y, cs: 1, ck: 'q', cax: hostPos.x, cay: hostPos.y, at: hub.clock.now() });
-          await g.update(root + '/input/guest1', { k: 0, ax: hostPos.x, ay: hostPos.y, cs: 1, at: hub.clock.now() });
-        }""", root)
+        box = page.locator('#c2').bounding_box()
+
+        def pt(cx, cy):
+            return (box['x'] + cx / W * box['width'], box['y'] + cy / H * box['height'])
+
+        # ── 클릭(좌/우 모두) 이동 + 초록 링 ──
+        x0 = page.evaluate("() => window.__dotArena.app.session.world.fighters[0].x")
+        page.mouse.click(*pt(120, 140))
+        ring = page.evaluate("() => { const m = window.__dotArena.app.session.world.mk; return m ? [m.x, m.y, m.t, m.c] : null; }")
+        check(bool(ring) and ring[3] == '#7dff8a' and ring[2] > 0, f'클릭 이동 초록 링 표시 (mk={ring})')
+        page.screenshot(path=os.path.join(OUT, 'shot_duel_ring.png'))
         page.wait_for_timeout(900)
-        gstate = page.evaluate("""() => {
+        x1 = page.evaluate("() => window.__dotArena.app.session.world.fighters[0].x")
+        check(x1 > x0 + 20, f'클릭 지점으로 이동 ({x0:.1f} → {x1:.1f})')
+        # 우클릭도 같은 방식으로 이동
+        page.mouse.click(*pt(90, 110), button='right')
+        page.wait_for_timeout(500)
+        x2 = page.evaluate("() => window.__dotArena.app.session.world.fighters[0].x")
+        check(x2 < x1 - 10, f'우클릭도 이동 ({x1:.1f} → {x2:.1f})')
+
+        # ── Q W E R 마우스 조준 발사 ──
+        page.mouse.move(*pt(254, 112))
+        page.keyboard.press('q')
+        page.wait_for_timeout(150)
+        qcd = page.evaluate("() => window.__dotArena.app.session.world.fighters[0].cd.q || 0")
+        check(qcd > 0, f'Q 스킬 발동·쿨다운 (cd={qcd})')
+        check(canvas_px(page, 30, SLOT_Y) == [85, 104, 124], '캔버스 스킬 칸 쿨타임 표시')
+
+        # ── 게스트 클릭 이동·타겟 → 방장 시뮬레이션에 반영 ──
+        gx0 = page.evaluate("() => window.__dotArena.app.session.world.fighters[1].x")
+        page.evaluate("""async (root) => {
+          await window.__hub.adapterFor('guest').update(root + '/input/guest1', { gx: 200, gy: 112, tg: 0, ax: 66, ay: 112, cs: 0, at: window.__hub.clock.now() });
+        }""", root)
+        page.wait_for_timeout(700)
+        gx1 = page.evaluate("() => window.__dotArena.app.session.world.fighters[1].x")
+        check(gx1 < gx0 - 15, f'게스트 클릭 이동 반영 ({gx0:.1f} → {gx1:.1f})')
+
+        page.evaluate("() => { window.__dotArena.app.session.world.fighters[0].hp = 1000; }")
+        page.evaluate("""async (root) => {
           const w = window.__dotArena.app.session.world;
-          const snap = window.__hub.get(window.__dotArena.app.session.root + '/state');
-          return { hostHp: w.fighters[0].hp, guestCdQ: w.fighters[1].cd.q, snapLen: snap ? snap.length : 0, proj: w.E.length };
-        }""")
-        check(gstate['snapLen'] > 50, f"스냅샷 기록됨 ({gstate['snapLen']} bytes)")
-        check(gstate['guestCdQ'] > 0, f"게스트 스킬 Q 처리됨 (cd={gstate['guestCdQ']})")
-        check(gstate['hostHp'] < 1000, f"게스트 삼연사 피격 반영 (hostHp={gstate['hostHp']})")
+          await window.__hub.adapterFor('guest').update(root + '/input/guest1', { gx: null, gy: null, tg: 1, ax: w.fighters[0].x, ay: w.fighters[0].y, cs: 0, at: window.__hub.clock.now() });
+        }""", root)
+        page.wait_for_timeout(1200)
+        st = page.evaluate("""() => { const w = window.__dotArena.app.session.world; return { tg: w.fighters[1].tg, hp: w.fighters[0].hp }; }""")
+        check(st['tg'] is True, '게스트 타겟(tg) 반영')
+        check(st['hp'] < 1000, f"게스트 자동 평타로 방장 피격 (hp={st['hp']})")
         check(page.inner_text('#hpnum0') != '1000 / 1000', 'HP 바 UI 갱신: ' + page.inner_text('#hpnum0'))
+
+        # ── 상대 클릭 → 빨간 테두리 + 자동 접근 + 자동 평타 ──
+        hp_before = page.evaluate("() => window.__dotArena.app.session.world.fighters[1].hp")
+        enemy = page.evaluate("() => { const f = window.__dotArena.app.session.world.fighters[1]; return [f.x, f.y]; }")
+        page.mouse.click(*pt(enemy[0], enemy[1] - 8))
+        page.wait_for_timeout(250)
+        tg_state = page.evaluate("""() => ({
+          app: window.__dotArena.app.duelTg,
+          f0: window.__dotArena.app.session.world.fighters[0].tg,
+        })""")
+        check(tg_state['app'] is True and tg_state['f0'] is True, '상대 클릭 → 타겟 고정')
+        red = count_red(page)
+        check(red > 40, f'상대 도트 외곽 빨간 테두리 픽셀 {red}')
+        page.wait_for_timeout(2500)
+        hp_after = page.evaluate("() => window.__dotArena.app.session.world.fighters[1].hp")
+        d = page.evaluate("""() => { const w = window.__dotArena.app.session.world; return Math.hypot(w.fighters[1].x - w.fighters[0].x, w.fighters[1].y - w.fighters[0].y); }""")
+        check(hp_after < hp_before, f'자동 평타 피해 ({hp_before} → {hp_after})')
+        check(d <= 50, f'평타 사거리까지 자동 접근 (거리 {d:.1f})')
         page.screenshot(path=os.path.join(OUT, 'shot_duel_fight.png'))
 
-        # 방장 평타(Space) → 잠시 후 게스트 HP 감소 확인용으로 게스트를 가까이·약하게
+        # ── KO ──
         page.evaluate("""() => {
           const w = window.__dotArena.app.session.world;
           w.fighters[0].x = 230; w.fighters[0].y = 112;
           w.fighters[1].x = 252; w.fighters[1].y = 112; w.fighters[1].hp = 5;
           w.fighters[0].cd = {};
         }""")
-        page.keyboard.press('Space')
-        page.wait_for_timeout(400)
-        check(page.evaluate("() => window.__dotArena.app.session.world.over"), '평타로 게스트 KO')
+        page.wait_for_timeout(700)
+        check(page.evaluate("() => window.__dotArena.app.session.world.over"), '타겟 자동 평타로 게스트 KO')
         check(page.locator('#kooverlay').evaluate("el => el.classList.contains('on')"), 'K.O. 오버레이 표시')
         page.screenshot(path=os.path.join(OUT, 'shot_duel_ko.png'))
         page.wait_for_function("() => window.__dotArena.app.session.meta.state === 'finished'", timeout=5000)
@@ -170,6 +249,7 @@ def main():
         page.wait_for_function("() => window.__dotArena.app.session.meta.state === 'fighting'", timeout=8000)
         hp = page.evaluate("() => { const w = window.__dotArena.app.session.world; return [w.fighters[0].hp, w.fighters[1].hp]; }")
         check(hp == [1000, 1000], f'2라운드 HP 초기화: {hp}')
+        check(page.evaluate("() => window.__dotArena.app.duelTg") is False, '새 라운드에서 타겟 초기화')
 
         # 상대 나가기 → 로비 복귀
         page.evaluate("""async (root) => { await window.__hub.adapterFor('guest').remove(root + '/lobby/guest1'); }""", root)
@@ -190,6 +270,7 @@ def main():
     passed = sum(1 for ok, _ in checks if ok)
     print(f'UI 흐름: {passed}/{len(checks)} 통과')
     sys.exit(0 if passed == len(checks) and not errors else 1)
+
 
 if __name__ == '__main__':
     main()

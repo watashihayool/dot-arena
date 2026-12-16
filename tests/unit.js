@@ -2,12 +2,13 @@
  * tests/unit.js — 헤드리스 브라우저에서 실행하는 도트 아레나 단위/통합 테스트
  * (Firebase 없이 MemoryHub 로 1대1 세션 두 개를 실제처럼 연결해 검증)
  */
-import { World, cdTicks, PVP_SCALE, BOUNDS, W, H } from '../src/sim.js';
+import { World, cdTicks, PVP_SCALE, BOUNDS, W, H, advanceMove } from '../src/sim.js';
 import { CH, SKILL_KEYS } from '../src/characters.js';
 import { packSnapshot, unpackSnapshot } from '../src/snapshot.js';
-import { DuelSession, generateRoomCode, normalizeCode, isValidCode, keysToVector, mapDbError } from '../src/duel.js';
+import { DuelSession, generateRoomCode, normalizeCode, isValidCode, mapDbError } from '../src/duel.js';
 import { createMemoryHub } from '../src/net/memory.js';
 import { CONFIG, roomPath } from '../src/config.js';
+import { drawWorld, drawSkillHud } from '../src/render.js';
 
 const results = [];
 let current = '';
@@ -37,13 +38,13 @@ export async function runTests() {
     assert(!isValidCode('AB12C'));
     assert(!isValidCode('ab12cd'));
   });
-  await test('이동 키 비트마스크 → 벡터', () => {
-    eq(JSON.stringify(keysToVector(0)), JSON.stringify({ x: 0, y: 0 }));
-    eq(JSON.stringify(keysToVector(1)), JSON.stringify({ x: 0, y: -1 }));
-    eq(JSON.stringify(keysToVector(2)), JSON.stringify({ x: 0, y: 1 }));
-    eq(JSON.stringify(keysToVector(4)), JSON.stringify({ x: -1, y: 0 }));
-    eq(JSON.stringify(keysToVector(8)), JSON.stringify({ x: 1, y: 0 }));
-    eq(JSON.stringify(keysToVector(8 | 2)), JSON.stringify({ x: 1, y: 1 }));
+  await test('클릭 이동(advanceMove): 클릭 지점까지 걷고 도착하면 멈춘다', () => {
+    const f = { x: 80, y: 104, charIndex: 0, go: { x: 140, y: 130 }, tg: false, ang: 0 };
+    let moved = 0;
+    for (let i = 0; i < 200; i++) if (advanceMove(f, null, CH[0].spd)) moved++;
+    assert(moved > 10, 'movement ticks=' + moved);
+    eq(f.go, null, '도착 후 목표 해제');
+    approx(f.x, 140, 0.001); approx(f.y, 130, 0.001);
   });
   await test('쿨타임 배율: 연습장(원본) vs 1대1', () => {
     const sword = CH[0].sk;
@@ -185,6 +186,28 @@ export async function runTests() {
     assert(a.hp < 1000, 'opponent damaged by zone');
   });
 
+  await test('1대1: 클릭 이동(go)으로 걸어가고, 타겟(tg)이 없으면 자동 평타 없음', () => {
+    const w = new World({ pvp: true, rng: fixedRng(0.99) });
+    const a = w.addFighter(0, 66, 112, 0);
+    const b = w.addFighter(1, 254, 112, 1);
+    a.go = { x: 160, y: 112 };
+    for (let i = 0; i < 120; i++) w.step();
+    approx(a.x, 160, 0.6, '클릭 지점으로 이동');
+    eq(a.go, null, '도착하면 목표 해제');
+    eq(b.hp, 1000, '타겟 없으면 평타 없음');
+  });
+  await test('1대1: 상대 클릭(tg) → 평타 사거리까지 다가가 자동 평타', () => {
+    const w = new World({ pvp: true, rng: fixedRng(0.99) });
+    const a = w.addFighter(0, 66, 112, 0); // 검사 사거리 40
+    const b = w.addFighter(1, 254, 112, 1);
+    a.tg = true;
+    for (let i = 0; i < 240; i++) w.step();
+    const d = Math.hypot(b.x - a.x, b.y - a.y);
+    assert(d <= 41, '사거리 안에서 멈춤: ' + d);
+    assert(b.hp < 1000, '자동 평타 피해: ' + (1000 - b.hp));
+    assert(a.cd.a >= 0, '평타 쿨다운 동작');
+  });
+
   // ── 4. 스냅샷 직렬화 ──
   await test('스냅샷 pack/unpack 라운드트립', () => {
     const w = new World({ pvp: true, rng: fixedRng(0.99) });
@@ -199,9 +222,21 @@ export async function runTests() {
     approx(u.p[0].x, w.fighters[0].x, 0.2);
     eq(u.p[1].hp, 1000);
     eq(u.e.length, w.E.length);
-    assert(u.e[0].kind === 'p' || u.e[0].kind === 'a');
     // 깨진 데이터는 null
     eq(unpackSnapshot('not json'), null);
+  });
+
+  await test('스냅샷 직렬화: 타겟(tg)과 클릭 이동 링(mk)도 함께 전달', () => {
+    const w = new World({ pvp: true, rng: fixedRng(0.99) });
+    w.addFighter(0, 66, 112, 0); w.addFighter(1, 254, 112, 1);
+    w.fighters[0].tg = true;
+    w.mk = { x: 120, y: 140, t: 18, c: '#7dff8a' };
+    const u = unpackSnapshot(packSnapshot(w, 3));
+    eq(u.p[0].tg, true, '방장 타겟 표시');
+    eq(u.p[1].tg, false);
+    assert(u.k && u.k[0] === 120 && u.k[1] === 140 && u.k[2] === 18, 'mk ring: ' + JSON.stringify(u.k));
+    w.mk = null;
+    eq(unpackSnapshot(packSnapshot(w, 4)).k, null);
   });
 
   // ── 5. 1대1 세션 통합 흐름 (MemoryHub + 가짜 시계) ──
@@ -265,7 +300,7 @@ export async function runTests() {
 
     // 게스트 이동 입력 → 방장 시뮬레이션에 반영
     const gx0 = host.world.fighters[1].x;
-    guest.setLocalInput(4, 66, 112); // 왼쪽 이동
+    guest.setLocalInput({ go: { x: 120, y: 112 }, tg: false, ax: 66, ay: 112 }); // 클릭 이동
     hub.clock.advance(16.67); host.hostFrame(16.67);
     hub.clock.advance(16.67); host.hostFrame(16.67);
     await flush();
@@ -392,6 +427,109 @@ export async function runTests() {
     eq(guest.cast('q', 50, 100), true);
     assert(guest.optimisticCd.q > 0, 'optimistic cd');
     eq(guest.cast('q', 50, 100), false, '연속 발동 차단');
+  });
+
+  await test('1대1 통합: 게스트 클릭 이동·상대 타겟 → 방장 시뮬레이션에서 자동 접근·자동 평타', async () => {
+    const hub = createMemoryHub();
+    const host = await DuelSession.create({ adapter: hub.adapterFor('h'), user: userA, name: 'H', charIndex: 0, callbacks: {}, rng: fixedRng(0.99) });
+    const guest = await DuelSession.join({ adapter: hub.adapterFor('g'), user: userB, code: host.code, name: 'G', charIndex: 0, callbacks: {}, rng: fixedRng(0.99) });
+    await guest.setReady(true); await host.setReady(true); await flush();
+    host.start(); await flush();
+    hub.clock.advance(CONFIG.COUNTDOWN_MS + 50); host.hostFrame(16.67); await flush();
+    eq(host.hostState, 'fighting');
+
+    const x0 = host.world.fighters[1].x;
+    guest.setLocalInput({ go: { x: 180, y: 112 }, tg: false, ax: 66, ay: 112 });
+    await flush();
+    for (let i = 0; i < 80; i++) { hub.clock.advance(16.67); host.hostFrame(16.67); }
+    await flush();
+    assert(host.world.fighters[1].x < x0 - 15, '게스트 클릭 이동: ' + host.world.fighters[1].x);
+    eq(host.world.fighters[1].moving, 0, '도착하면 걷기 모션 멈춤');
+    approx(host.world.fighters[1].x, 180, 1.5, '클릭 지점 도착');
+
+    guest.setLocalInput({ go: null, tg: true, ax: 66, ay: 112 });
+    await flush();
+    hub.clock.advance(16.67); host.hostFrame(16.67);
+    await flush();
+    assert(host.world.fighters[1].tg === true, '게스트 타겟 반영');
+    for (let i = 0; i < 240; i++) { hub.clock.advance(16.67); host.hostFrame(16.67); }
+    await flush();
+    assert(host.world.fighters[0].hp < 1000, '게스트 자동 평타로 방장 피해: ' + host.world.fighters[0].hp);
+    const view = guest.buildGuestView();
+    const own = view.fighters[1];
+    const d = Math.hypot(view.fighters[0].x - own.x, view.fighters[0].y - own.y);
+    assert(d <= 41, '게스트 화면에서도 사거리 안: ' + d);
+    eq(own.tg, true, '게스트 화면 타겟 표시');
+    await host.leave();
+  });
+
+  // ── 6. 캔버스 안 스킬 칸·대상 테두리 렌더 ──
+  await test('렌더: 캔버스 왼쪽 아래 네모난(20×20) 스킬 칸 5개 — 준비 시 노란 테두리, 쿨타임 시 회색 테두리', () => {
+    const mkCv = () => {
+      const cv = document.createElement('canvas');
+      cv.width = W; cv.height = H;
+      const g = cv.getContext('2d');
+      g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+      return { cv, g };
+    };
+    const { g } = mkCv();
+    drawSkillHud(g, 0, { a: 0, q: 0, w: 0, e: 0, r: 0 }, false);
+    const px = (ctx, x, y) => { const d = ctx.getImageData(x, y, 1, 1).data; return d[0] + ',' + d[1] + ',' + d[2]; };
+    for (let i = 0; i < 5; i++) {
+      const x = 6 + i * 24, y = H - 26;
+      eq(px(g, x, y), '255,209,102', `slot ${i} 왼쪽 위 테두리`);
+      eq(px(g, x + 19, y + 19), '255,209,102', `slot ${i} 오른쪽 아래 테두리`);
+      eq(px(g, x + 21, y), '0,0,0', `slot ${i} 사이 간격(20px 정사각형)`);
+      eq(px(g, x, y + 20), '0,0,0', `slot ${i} 아래 여백`);
+    }
+    eq(px(g, 6 + 5 * 24, H - 26), '0,0,0', '칸은 다섯 개까지');
+
+    const { g: g2 } = mkCv();
+    drawSkillHud(g2, 0, { q: 600 }, false);
+    eq(px(g2, 30, H - 26), '85,104,124', '쿨타임 중에는 회색 테두리');
+  });
+  await test('렌더: 타겟(tg) 잡힌 상대 도트 외곽에 빨간 테두리(#ff3b3b)', () => {
+    const viewWith = (tg) => ({
+      pvp: true, fr: 0, E: [], T: [], PT: [], dummy: null, mk: null,
+      fighters: [
+        { charIndex: 0, side: 0, x: 100, y: 112, ang: 0, hp: 1000, maxHp: 1000, swing: 0, hitFlash: 0, buff: 0, dead: false, moving: 0, cd: {}, tg: false },
+        { charIndex: 1, side: 1, x: 220, y: 112, ang: Math.PI, hp: 1000, maxHp: 1000, swing: 0, hitFlash: 0, buff: 0, dead: false, moving: 0, cd: {}, tg },
+      ],
+    });
+    const countRed = (tg) => {
+      const cv = document.createElement('canvas');
+      cv.width = W; cv.height = H;
+      const g = cv.getContext('2d');
+      drawWorld(g, viewWith(tg));
+      const d = g.getImageData(0, 0, W, H).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] === 255 && d[i + 1] === 59 && d[i + 2] === 59) n++;
+      return n;
+    };
+    eq(countRed(false), 0, '타겟 전에는 빨간 테두리 없음');
+    const on = countRed(true);
+    assert(on > 40, '빨간 테두리 픽셀 수: ' + on);
+  });
+  await test('렌더: 연습장 허수아비 타겟 빨간 테두리 + 클릭 이동 초록 링', () => {
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const g = cv.getContext('2d');
+    const view = {
+      pvp: false, fr: 0, E: [], T: [], PT: [],
+      dummy: { x: 215, y: 104, hp: 1000, fl: 0, sh: 0 },
+      fighters: [{ charIndex: 0, side: 0, x: 80, y: 104, ang: 0, hp: 1000, maxHp: 1000, swing: 0, hitFlash: 0, buff: 0, dead: false, moving: 0, cd: {}, tg: true }],
+      mk: { x: 120, y: 150, t: 20, c: '#7dff8a' },
+      hud: { ci: 0, cd: {}, pvp: false },
+    };
+    drawWorld(g, view);
+    const d = g.getImageData(0, 0, W, H).data;
+    let red = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i] === 255 && d[i + 1] === 59 && d[i + 2] === 59) red++;
+    assert(red > 40, '허수아비 빨간 테두리: ' + red);
+    eq(view.mk.t, 19, '클릭 이동 링이 그려지고 수명이 준다');
+    // 캔버스 안 스킬 칸도 함께 그려졌는지
+    const hudPx = g.getImageData(6, H - 26, 1, 1).data;
+    eq(hudPx[0] + ',' + hudPx[1] + ',' + hudPx[2], '255,209,102', '캔버스 내 스킬 칸');
   });
 
   // 결과 출력

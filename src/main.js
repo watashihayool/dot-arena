@@ -6,7 +6,7 @@
  */
 import { CONFIG } from './config.js';
 import { CH, SKILL_KEYS } from './characters.js';
-import { World, W, H, DX, DY, clamp, cdTicks } from './sim.js';
+import { World, W, H, DX, DY, clamp, cdTicks, RING_COLOR } from './sim.js';
 import { drawWorld } from './render.js';
 import { drawPreview } from './sprites.js';
 import { iconSet } from './icons.js';
@@ -29,7 +29,8 @@ const app = {
   lastView: null,
   keys: new Set(),
   pointer: { x: 160, y: 112, active: false },
-  touchMove: null,
+  duelMove: null,   // 1대1 클릭 이동 지점 (원본 p.mv)
+  duelTg: false,    // 1대1 상대 타겟 여부 (원본 p.tg)
   toastTimer: null,
   _duelLast: 0,
   _koSfxPlayed: false,
@@ -184,6 +185,8 @@ function soloLoop(t) {
     s.world.step();
     s.acc -= 16.67;
   }
+  // 캔버스 안 네모난 스킬 쿨타임 칸 (원본 hudDraw)
+  s.world.hud = { ci: s.f.charIndex, cd: s.f.cd, pvp: false };
   drawWorld($('#c').getContext('2d'), s.world);
   updateHud($('#hud'), s.f.charIndex, s.f.cd, false);
   if (s.world.fr % 6 === 0) $('#info').textContent = `총 피해 ${s.world.total} / 초당 피해 ${s.world.dps()}`;
@@ -492,7 +495,8 @@ async function leaveSession() {
   const s = app.session;
   if (!s) return;
   app.session = null;
-  app.touchMove = null;
+  app.duelMove = null;
+  app.duelTg = false;
   app.keys.clear();
   try { await s.leave(); } catch { /* ignore */ }
 }
@@ -534,6 +538,11 @@ function makeCallbacks() {
 function handleMeta(meta, prev) {
   const s = app.session;
   if (!s || !meta) return;
+  // 새 라운드: 타겟·이동 지점을 초기화하고 마우스 조준만 유지
+  if (meta.state === 'countdown' && (!prev || prev.state !== 'countdown')) {
+    app.duelTg = false;
+    app.duelMove = null;
+  }
   if (meta.state === 'countdown' || meta.state === 'fighting') {
     if (app.screen !== 'duelplay') enterDuelPlay();
     if (meta.state !== 'finished') hideResult();
@@ -554,7 +563,8 @@ function enterDuelPlay() {
   const s = app.session;
   if (!s) return;
   app.pointer.active = false;
-  app.touchMove = null;
+  app.duelMove = null;
+  app.duelTg = false;
   app.keys.clear();
   app._duelLast = 0;
   app._koSfxPlayed = false;
@@ -654,9 +664,40 @@ function enemyPoint() {
   return { x: 160, y: 112 };
 }
 
+/** 좌표가 상대 캐릭터 도트(약 24×32) 안을 눌렀는지 */
+function hitsEnemy(px, py) {
+  const e = enemyPoint();
+  return Math.abs(px - e.x) < 18 && py > e.y - 36 && py < e.y + 18;
+}
+
 function aimPoint() {
-  if (app.pointer.active && !app.touchMove) return { x: app.pointer.x, y: app.pointer.y };
+  if (app.pointer.active) return { x: app.pointer.x, y: app.pointer.y };
   return enemyPoint();
+}
+
+/**
+ * 1대1에서도 연습장과 같은 기본 틀: 클릭(좌/우 모두)으로 이동, 상대를 클릭하면 타겟 고정.
+ * 상대를 클릭하면 → 상대에게 빨간 테두리 + 사거리까지 자동 접근 + 자동 평타.
+ * 빈 바닥을 클릭하면 → 그 지점으로 걸어가고 바닥에 초록 링이 퍼진다.
+ */
+function duelPointerAt(px, py) {
+  const s = app.session;
+  if (!s) return;
+  app.pointer.x = px; app.pointer.y = py; app.pointer.active = true;
+  if (hitsEnemy(px, py)) {
+    app.duelTg = true;
+    app.duelMove = null;
+    if (s.role === 'host' && s.world) s.world.mk = null;
+    else { s.localMk = null; }
+  } else {
+    app.duelTg = false;
+    const tx = clamp(px, 12, W - 12), ty = clamp(py, 48, H - 18);
+    app.duelMove = { x: tx, y: ty };
+    const mk = { x: tx, y: ty, t: 20, c: RING_COLOR };
+    if (s.role === 'host') { if (s.world) s.world.mk = mk; }
+    else s.localMk = mk;
+  }
+  sfx.click();
 }
 
 function doDuelCast(key, pt) {
@@ -676,45 +717,16 @@ function duelPos(e) {
 c2cv.addEventListener('pointerdown', (e) => {
   if (app.screen !== 'duelplay' || !app.session) return;
   e.preventDefault();
-  if (e.pointerType === 'touch') {
-    app.touchMove = { id: e.pointerId, ox: e.clientX, oy: e.clientY, dx: 0, dy: 0 };
-  } else {
-    const p = duelPos(e);
-    app.pointer.x = p.x; app.pointer.y = p.y; app.pointer.active = true;
-    if (e.button === 0) doDuelCast('a', { x: p.x, y: p.y });
-  }
-  try { c2cv.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  const p = duelPos(e);
+  duelPointerAt(p.x, p.y);
 });
 c2cv.addEventListener('pointermove', (e) => {
   if (app.screen !== 'duelplay') return;
-  if (e.pointerType === 'touch') {
-    if (app.touchMove && app.touchMove.id === e.pointerId) {
-      app.touchMove.dx = e.clientX - app.touchMove.ox;
-      app.touchMove.dy = e.clientY - app.touchMove.oy;
-    }
-  } else {
-    const p = duelPos(e);
-    app.pointer.x = p.x; app.pointer.y = p.y; app.pointer.active = true;
-  }
+  const p = duelPos(e);
+  app.pointer.x = p.x; app.pointer.y = p.y; app.pointer.active = true;
 });
-function endDuelTouch(e) { if (app.touchMove && app.touchMove.id === e.pointerId) app.touchMove = null; }
-c2cv.addEventListener('pointerup', endDuelTouch);
-c2cv.addEventListener('pointercancel', endDuelTouch);
-c2cv.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') app.pointer.active = false; });
+c2cv.addEventListener('pointerleave', () => { app.pointer.active = false; });
 c2cv.addEventListener('contextmenu', (e) => e.preventDefault());
-
-function touchToMask(tm) {
-  if (!tm) return 0;
-  const L = Math.hypot(tm.dx, tm.dy);
-  if (L < 12) return 0;
-  const nx = tm.dx / L, ny = tm.dy / L;
-  let k = 0;
-  if (nx > 0.38) k |= 8;
-  if (nx < -0.38) k |= 4;
-  if (ny > 0.38) k |= 2;
-  if (ny < -0.38) k |= 1;
-  return k;
-}
 
 function duelLoop(t) {
   const s = app.session;
@@ -723,26 +735,19 @@ function duelLoop(t) {
   app._duelLast = t;
   const g = c2cv.getContext('2d');
 
-  let k = 0;
-  if (app.touchMove) k = touchToMask(app.touchMove);
-  else {
-    if (app.keys.has('ArrowUp')) k |= 1;
-    if (app.keys.has('ArrowDown')) k |= 2;
-    if (app.keys.has('ArrowLeft')) k |= 4;
-    if (app.keys.has('ArrowRight')) k |= 8;
-  }
+  const enemy = enemyPoint();
+  const aim = app.pointer.active ? { x: app.pointer.x, y: app.pointer.y } : enemy;
+  const input = { go: app.duelMove, tg: app.duelTg, ax: aim.x, ay: aim.y };
 
   let view;
   const meta = s.meta || {};
   if (s.role === 'host') {
-    const w = s.world;
-    const enemy = w && w.fighters[1] ? { x: w.fighters[1].x, y: w.fighters[1].y - 2 } : { x: 254, y: 112 };
-    const aim = app.pointer.active && !app.touchMove ? { x: app.pointer.x, y: app.pointer.y } : enemy;
-    s.setHostInput(k, aim.x, aim.y);
+    s.setHostInput(input);
     s.hostFrame(dt);
     view = s.world;
     app.lastView = view;
     if (view) {
+      view.hud = { ci: view.fighters[0].charIndex, cd: view.fighters[0].cd, pvp: true };
       drawWorld(g, view);
       const f0 = view.fighters[0];
       updateHud($('#hud2'), f0.charIndex, f0.cd, true);
@@ -751,11 +756,12 @@ function duelLoop(t) {
   } else {
     view = s.buildGuestView();
     app.lastView = view;
-    const enemy = view.fighters[0] ? { x: view.fighters[0].x, y: view.fighters[0].y - 2 } : { x: 66, y: 112 };
-    const aim = app.pointer.active && !app.touchMove ? { x: app.pointer.x, y: app.pointer.y } : enemy;
-    s.setLocalInput(k, aim.x, aim.y);
-    drawWorld(g, view);
+    s.setLocalInput(input);
     const own = view.fighters[1];
+    const cd = Object.assign({}, own.cd || {});
+    for (const k of SKILL_KEYS) cd[k] = Math.max(cd[k] || 0, (s.optimisticCd && s.optimisticCd[k]) || 0);
+    view.hud = { ci: own.charIndex, cd, pvp: true };
+    drawWorld(g, view);
     updateHud($('#hud2'), own.charIndex, own.cd, true, s.optimisticCd);
     updateDuelBars(view.fighters[0].hp, view.fighters[1].hp);
   }
@@ -841,17 +847,18 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (app.screen === 'duelplay') {
-    const moved = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
-    if (moved.includes(e.code)) { e.preventDefault(); app.keys.add(e.code); return; }
-    if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) doDuelCast('a', aimPoint()); return; }
-    if (!e.repeat && ['KeyQ', 'KeyW', 'KeyE', 'KeyR'].includes(e.code)) { e.preventDefault(); doDuelCast(e.code[3].toLowerCase(), aimPoint()); return; }
+    if (!e.repeat && ['KeyQ', 'KeyW', 'KeyE', 'KeyR'].includes(e.code)) {
+      e.preventDefault();
+      doDuelCast(e.code[3].toLowerCase(), aimPoint());
+      return;
+    }
   }
   if (e.code === 'Escape') {
     if (app.screen === 'chars') show('menu');
   }
 });
 window.addEventListener('keyup', (e) => { app.keys.delete(e.code); });
-window.addEventListener('blur', () => { app.keys.clear(); app.touchMove = null; });
+window.addEventListener('blur', () => { app.keys.clear(); });
 
 // ── 전역 루프 ─────────────────────────────────────────────────
 function loop(t) {
@@ -876,6 +883,12 @@ try {
   app.sel = clamp(Number.isFinite(saved) ? saved : 0, 0, CH.length - 1);
 } catch { app.sel = 0; }
 try { const n = localStorage.getItem('dotarena-nick'); if (n && $('#nick')) $('#nick').value = n; } catch { /* ignore */ }
+// 터치 기기에서만 캔버스 아래 HTML 스킬 슬롯을 보여 준다 (PC는 캔버스 안 네모난 칸만)
+try {
+  if ((window.matchMedia && window.matchMedia('(pointer: coarse)').matches) || 'ontouchstart' in window) {
+    document.body.classList.add('touch');
+  }
+} catch { /* ignore */ }
 refreshMuteBtn();
 renderAuth();
 initOnline();

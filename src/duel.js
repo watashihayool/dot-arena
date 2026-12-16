@@ -13,7 +13,7 @@
  */
 import { CONFIG, roomPath } from './config.js';
 import { CH, SKILL_KEYS } from './characters.js';
-import { World, clamp, BOUNDS, W, H, cdTicks } from './sim.js';
+import { World, clamp, BOUNDS, W, H, cdTicks, advanceMove } from './sim.js';
 import { packSnapshot, unpackSnapshot } from './snapshot.js';
 
 export function duelError(code, message) {
@@ -36,11 +36,8 @@ export function isValidCode(s) {
   return /^[A-Z0-9]{6}$/.test(String(s || ''));
 }
 
-/** 이동 키 비트마스크: 1=위, 2=아래, 4=왼쪽, 8=오른쪽 */
-export function keysToVector(mask) {
-  const k = Number(mask) || 0;
-  return { x: (k & 8 ? 1 : 0) - (k & 4 ? 1 : 0), y: (k & 2 ? 1 : 0) - (k & 1 ? 1 : 0) };
-}
+/** 이동 입력을 DB에 기록하는 최소 주기(ms). 입력이 바뀌면 즉시 보낸다. */
+const INPUT_KEEPALIVE_MS = 200;
 
 export function mapDbError(err) {
   const code = String(err && err.code || '');
@@ -86,15 +83,15 @@ export class DuelSession {
     this.guestUid = null;
     this.guestInputs = {};
     this.guestQueue = [];
-    this.hostLocalInput = { k: 0, ax: 100, ay: 112 };
+    this.hostLocalInput = { go: null, tg: false, ax: 100, ay: 112 };
     this.koDeadline = 0;
     this._hadGuest = false;
 
     // guest
-    this.localInput = { k: 0, ax: 200, ay: 112 };
+    this.localInput = { go: null, tg: false, ax: 200, ay: 112 };
+    this.localMk = null;
     this.castSeq = 0;
     this.lastInputSent = 0;
-    this.lastSentKey = -1;
     this.snapshots = [];
     this.latestSnap = null;
     this.pred = { x: SPAWN[1].x, y: SPAWN[1].y, init: false };
@@ -405,11 +402,14 @@ export class DuelSession {
   }
 
   // ── 전투: 방장 ──────────────────────────────────────────────
-  setHostInput(k, ax, ay) {
+  /** 방장 입력: 클릭 이동 지점(go) · 상대 타겟(tg) · 마우스 조준(ax, ay) */
+  setHostInput(input) {
+    const o = input || {};
     this.hostLocalInput = {
-      k: (k | 0) & 15,
-      ax: clamp(Number(ax) || 0, 0, W),
-      ay: clamp(Number(ay) || 0, 0, H),
+      go: o.go ? { x: clamp(Number(o.go.x) || 0, 0, W), y: clamp(Number(o.go.y) || 0, 0, H) } : null,
+      tg: !!o.tg,
+      ax: clamp(Number(o.ax) || 0, 0, W),
+      ay: clamp(Number(o.ay) || 0, 0, H),
     };
   }
 
@@ -478,19 +478,21 @@ export class DuelSession {
     const w = this.world;
     const f0 = w.fighters[0], f1 = w.fighters[1];
     const hi = this.hostLocalInput;
-    const v0 = keysToVector(hi.k);
-    f0.mvx = v0.x; f0.mvy = v0.y;
+    f0.go = hi.go ? { x: hi.go.x, y: hi.go.y } : null;
+    f0.tg = !!hi.tg;
     if (!f0.dead) f0.ang = Math.atan2(hi.ay - f0.y, hi.ax - f0.x);
 
     const gi = this.guestUid ? this.guestInputs[this.guestUid] : null;
     if (gi) {
-      const v1 = keysToVector(gi.k);
-      f1.mvx = v1.x; f1.mvy = v1.y;
+      const gx = gi.gx == null ? NaN : Number(gi.gx);
+      const gy = gi.gy == null ? NaN : Number(gi.gy);
+      f1.go = Number.isFinite(gx) && Number.isFinite(gy) ? { x: clamp(gx, 0, W), y: clamp(gy, 0, H) } : null;
+      f1.tg = !!(gi.tg === 1 || gi.tg === true || gi.tg === '1');
       if (!f1.dead && Number.isFinite(Number(gi.ax)) && Number.isFinite(Number(gi.ay))) {
         f1.ang = Math.atan2(Number(gi.ay) - f1.y, Number(gi.ax) - f1.x);
       }
     } else {
-      f1.mvx = 0; f1.mvy = 0;
+      f1.go = null; f1.tg = false;
     }
     while (this.guestQueue.length) {
       const c = this.guestQueue.shift();
@@ -517,26 +519,32 @@ export class DuelSession {
   }
 
   // ── 전투: 게스트 ────────────────────────────────────────────
-  setLocalInput(k, ax, ay) {
+  /** 게스트 입력: 클릭 이동 지점(go) · 상대 타겟(tg) · 마우스 조준(ax, ay) */
+  setLocalInput(input) {
     if (this.role !== 'guest' || this.closed) return;
-    this.localInput = {
-      k: (k | 0) & 15,
-      ax: clamp(Number(ax) || 0, 0, W),
-      ay: clamp(Number(ay) || 0, 0, H),
-    };
+    const o = input || {};
+    const go = o.go ? { x: clamp(Number(o.go.x) || 0, 0, W), y: clamp(Number(o.go.y) || 0, 0, H) } : null;
+    const ax = clamp(Number(o.ax) || 0, 0, W);
+    const ay = clamp(Number(o.ay) || 0, 0, H);
+    const prev = this.localInput;
+    this.localInput = { go, tg: !!o.tg, ax, ay };
+    const moved = (!prev.go) !== (!go)
+      || (go && prev.go && (Math.abs(go.x - prev.go.x) > 0.5 || Math.abs(go.y - prev.go.y) > 0.5));
+    const changed = moved || this.localInput.tg !== prev.tg
+      || Math.abs(ax - prev.ax) > 1 || Math.abs(ay - prev.ay) > 1;
     const now = this.adapter.now();
-    if (this.localInput.k !== this.lastSentKey || now - this.lastInputSent >= 60) {
-      this._sendInput();
-    }
+    if (changed || now - this.lastInputSent >= INPUT_KEEPALIVE_MS) this._sendInput();
   }
 
   _sendInput(extra = null) {
     if (this.role !== 'guest' || this.closed) return;
     const now = this.adapter.now();
     this.lastInputSent = now;
-    this.lastSentKey = this.localInput.k;
+    const go = this.localInput.go;
     const payload = {
-      k: this.localInput.k | 0,
+      gx: go ? Math.round(go.x * 10) / 10 : null,
+      gy: go ? Math.round(go.y * 10) / 10 : null,
+      tg: this.localInput.tg ? 1 : 0,
       ax: Math.round(this.localInput.ax * 10) / 10,
       ay: Math.round(this.localInput.ay * 10) / 10,
       cs: this.castSeq,
@@ -573,6 +581,8 @@ export class DuelSession {
     this.guestTexts = [];
     this.guestTextIds = new Set();
     this.guestPT = [];
+    this.localMk = null;
+    this.localInput = { go: null, tg: false, ax: this.localInput.ax, ay: this.localInput.ay };
     this.optimisticCd = { a: 0, q: 0, w: 0, e: 0, r: 0 };
   }
 
@@ -590,8 +600,8 @@ export class DuelSession {
     const hostChar = this._lobbyChar(hostUid, 0);
     const guestChar = this._lobbyChar(this.uid, this.charIndex);
     const baseFighters = () => [
-      { charIndex: hostChar, side: 0, x: SPAWN[0].x, y: SPAWN[0].y, ang: 0, hp: 1000, maxHp: 1000, swing: 0, hitFlash: 0, buff: 0, dead: false, moving: 0, dash: 0, cd: {} },
-      { charIndex: guestChar, side: 1, x: SPAWN[1].x, y: SPAWN[1].y, ang: Math.PI, hp: 1000, maxHp: 1000, swing: 0, hitFlash: 0, buff: 0, dead: false, moving: 0, dash: 0, cd: {} },
+      { charIndex: hostChar, side: 0, x: SPAWN[0].x, y: SPAWN[0].y, ang: 0, hp: 1000, maxHp: 1000, swing: 0, hitFlash: 0, buff: 0, dead: false, moving: 0, dash: 0, cd: {}, tg: false, go: null },
+      { charIndex: guestChar, side: 1, x: SPAWN[1].x, y: SPAWN[1].y, ang: Math.PI, hp: 1000, maxHp: 1000, swing: 0, hitFlash: 0, buff: 0, dead: false, moving: 0, dash: 0, cd: {}, tg: false, go: null },
     ];
     const dtMs = Math.min(60, Math.max(0, now - (this.lastGuestFrame || now)));
     this.lastGuestFrame = now;
@@ -615,8 +625,9 @@ export class DuelSession {
     }
 
     const snaps = this.snapshots;
+    const myMk = this.localMk && this.localMk.t > 0 ? this.localMk : null;
     if (!snaps.length) {
-      return { pvp: true, fr: this.guestFr, fighters: baseFighters(), E: [], T: this.guestTexts, PT: this.guestPT, over: false, winner: -1, dummy: null, mk: null };
+      return { pvp: true, fr: this.guestFr, fighters: baseFighters(), E: [], T: this.guestTexts, PT: this.guestPT, over: false, winner: -1, dummy: null, mk: myMk };
     }
     const L = snaps[snaps.length - 1].d;
     const targetT = now - INTERP_DELAY_MS;
@@ -647,6 +658,8 @@ export class DuelSession {
         swing: cur.swing || 0, hitFlash: cur.hitFlash || 0, buff: cur.buff || 0,
         dead: !!cur.dead, moving: cur.moving || 0, dash: cur.dash || 0,
         cd: cur.cd || {},
+        tg: !!cur.tg,
+        go: null,
       };
       return f;
     });
@@ -656,14 +669,13 @@ export class DuelSession {
     if (this.meta?.state === 'fighting' || curSnap.st === 2) {
       if (!this.pred.init) { this.pred.x = ownHost.x; this.pred.y = ownHost.y; this.pred.init = true; this.lastPredSeq = L.s; }
       if (!ownHost.dead) {
-        const v = keysToVector(this.localInput.k);
         const ch = CH[guestChar];
         const sp = ch.spd * (ownHost.buff > 0 ? 1.5 : 1);
-        if (v.x || v.y) {
-          const l = Math.hypot(v.x, v.y) || 1;
-          const k = dtMs / (1000 / 60);
-          this.pred.x += (v.x / l) * sp * k;
-          this.pred.y += (v.y / l) * sp * k;
+        const predF = { x: this.pred.x, y: this.pred.y, charIndex: guestChar, go: this.localInput.go, tg: this.localInput.tg, ang: fighters[1].ang };
+        const opp = curSnap.p[0] ? { x: curSnap.p[0].x, y: curSnap.p[0].y } : null;
+        this.pred.x = predF.x; this.pred.y = predF.y;
+        if (advanceMove(predF, opp, sp, dtMs / (1000 / 60))) {
+          this.pred.x = predF.x; this.pred.y = predF.y;
           fighters[1].moving = 1;
         }
         this.pred.x = clamp(this.pred.x, BOUNDS.x0, BOUNDS.x1);
@@ -681,6 +693,8 @@ export class DuelSession {
       fighters[1].y = this.pred.y;
       // 조준 각도는 내 커서 기준으로 즉시 반영
       fighters[1].ang = Math.atan2(this.localInput.ay - this.pred.y, this.localInput.ax - this.pred.x);
+      // 타겟 여부는 내 클릭이 즉시 반영(상대 쪽 표시가 바로 뜨도록)
+      fighters[1].tg = !!this.localInput.tg;
     }
 
     // 이펙트 보간 (id 매칭)
@@ -702,7 +716,7 @@ export class DuelSession {
       over: curSnap.st === 2,
       winner: curSnap.w,
       dummy: null,
-      mk: null,
+      mk: myMk || (curSnap.k ? { x: curSnap.k[0], y: curSnap.k[1], t: curSnap.k[2], c: '#7dff8a' } : null),
     };
   }
 
